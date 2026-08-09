@@ -8,7 +8,11 @@ for extracurricular activities at Mergington High School.
 from fastapi import FastAPI, HTTPException
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import RedirectResponse
+from pydantic import BaseModel
+from fastapi import Request, Response, Depends, status
 import os
+import json
+import secrets
 from pathlib import Path
 
 app = FastAPI(title="Mergington High School API",
@@ -18,6 +22,28 @@ app = FastAPI(title="Mergington High School API",
 current_dir = Path(__file__).parent
 app.mount("/static", StaticFiles(directory=os.path.join(Path(__file__).parent,
           "static")), name="static")
+
+
+class LoginRequest(BaseModel):
+    username: str
+    password: str
+
+
+def load_teacher_credentials() -> dict[str, str]:
+    teachers_file = current_dir / "teachers.json"
+    with open(teachers_file, "r", encoding="utf-8") as file:
+        raw_data = json.load(file)
+
+    teacher_map: dict[str, str] = {}
+    for teacher in raw_data.get("teachers", []):
+        teacher_map[teacher["username"]] = teacher["password"]
+
+    return teacher_map
+
+
+teacher_credentials = load_teacher_credentials()
+# Stores active session token -> teacher username.
+active_sessions: dict[str, str] = {}
 
 # In-memory activity database
 activities = {
@@ -88,8 +114,65 @@ def get_activities():
     return activities
 
 
+def require_teacher(request: Request) -> str:
+    session_token = request.cookies.get("teacher_session")
+    if not session_token or session_token not in active_sessions:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Teacher authentication required"
+        )
+
+    return active_sessions[session_token]
+
+
+@app.get("/auth/me")
+def get_auth_state(request: Request):
+    session_token = request.cookies.get("teacher_session")
+    if not session_token or session_token not in active_sessions:
+        return {"authenticated": False, "username": None}
+
+    return {
+        "authenticated": True,
+        "username": active_sessions[session_token]
+    }
+
+
+@app.post("/auth/login")
+def login_teacher(payload: LoginRequest, response: Response):
+    valid_password = teacher_credentials.get(payload.username)
+    if valid_password is None or valid_password != payload.password:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid teacher username or password"
+        )
+
+    session_token = secrets.token_urlsafe(32)
+    active_sessions[session_token] = payload.username
+    response.set_cookie(
+        key="teacher_session",
+        value=session_token,
+        httponly=True,
+        samesite="lax"
+    )
+
+    return {
+        "message": "Logged in successfully",
+        "username": payload.username
+    }
+
+
+@app.post("/auth/logout")
+def logout_teacher(request: Request, response: Response):
+    session_token = request.cookies.get("teacher_session")
+    if session_token:
+        active_sessions.pop(session_token, None)
+
+    response.delete_cookie("teacher_session")
+    return {"message": "Logged out successfully"}
+
+
 @app.post("/activities/{activity_name}/signup")
-def signup_for_activity(activity_name: str, email: str):
+def signup_for_activity(activity_name: str, email: str, teacher: str = Depends(require_teacher)):
     """Sign up a student for an activity"""
     # Validate activity exists
     if activity_name not in activities:
@@ -107,11 +190,11 @@ def signup_for_activity(activity_name: str, email: str):
 
     # Add student
     activity["participants"].append(email)
-    return {"message": f"Signed up {email} for {activity_name}"}
+    return {"message": f"{teacher} signed up {email} for {activity_name}"}
 
 
 @app.delete("/activities/{activity_name}/unregister")
-def unregister_from_activity(activity_name: str, email: str):
+def unregister_from_activity(activity_name: str, email: str, teacher: str = Depends(require_teacher)):
     """Unregister a student from an activity"""
     # Validate activity exists
     if activity_name not in activities:
@@ -129,4 +212,4 @@ def unregister_from_activity(activity_name: str, email: str):
 
     # Remove student
     activity["participants"].remove(email)
-    return {"message": f"Unregistered {email} from {activity_name}"}
+    return {"message": f"{teacher} unregistered {email} from {activity_name}"}
